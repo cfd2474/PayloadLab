@@ -6,14 +6,14 @@ Built on DJI Mobile SDK 5.21 (package `com.atakpilot2.payloadlab`).
 
 ## Safety
 
-Use on the ground only, with the propellers off, nothing hanging from any hook, and people clear. Reading is harmless; **Send** and **Send raw** can make a payload act (switch a light, open a hook). Each one asks for confirmation first.
+Steps 1–2 only read from the payload: they're fine on the ground with the propellers on and the motors off. **Send** and **Send raw** (steps 3–4) can make a payload act (switch a light, open a hook): use them only with the propellers off, nothing hanging from any hook, and people clear. Each one asks for confirmation first.
 
 Close DJI Pilot 2 and ATAKPilot2 before opening Payload Lab: only one app can use the aircraft at a time.
 
 ## Using it
 
 1. **Port**: pick the port the payload is on, and press Refresh if it isn't listed yet.
-2. **Collect (read-only)**:
+2. **Collect (read-only)**: **Run read-only check** does all of the following in about 3 minutes and saves the report to Downloads. Or run them one at a time:
    - **Snapshot**: every value the SDK has for that payload (name, firmware, control lists, control description, status text, light state…).
    - **Ask for controls / Fetch control file**: the requests ATAKPilot2 makes; the log shows what comes back.
    - **Probe**: reads control numbers 0 up to the highest number for each control type and lists the ones that answer. It never changes anything.

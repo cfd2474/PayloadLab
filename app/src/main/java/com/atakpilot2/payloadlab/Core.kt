@@ -24,6 +24,12 @@ object Core {
     fun ascii(bytes: ByteArray?): String =
         bytes?.map { b -> val c = b.toInt() and 0xFF; if (c in 32..126) c.toChar() else '.' }?.joinToString("") ?: ""
 
+    /**
+     * [s] with every number replaced by "#", so a status text whose readings change (temperatures)
+     * but whose wording doesn't is logged once, not every second.
+     */
+    fun shape(s: String): String = s.replace(Regex("-?\\d+(\\.\\d+)?"), "#")
+
     /** One probe read: the payload answered (value) or not (error code). */
     data class Read(val type: String, val index: Int, val value: Int?, val error: String?)
 

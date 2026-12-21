@@ -99,8 +99,9 @@ class MainActivity : Activity() {
     private fun build(): View {
         val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(12), px(8), px(12), px(8)) }
         left.addView(text("Payload Lab ${BuildConfig.VERSION_NAME} (${BuildConfig.GIT_COMMIT})", 18f, true))
-        left.addView(text("For decoding a payload's controls. Ground only · propellers off · nothing on the hooks · " +
-            "close DJI Pilot 2 and ATAKPilot2 first (only one app can use the aircraft).", 13f, color = Color.parseColor("#FFB74D")))
+        left.addView(text("For decoding a payload's controls. Close DJI Pilot 2 and ATAKPilot2 first (only one app can use the aircraft).", 13f))
+        left.addView(text("Steps 1–2 only read: fine on the ground with the propellers on and the motors off. " +
+            "Steps 3–4 can make the payload act: propellers off, nothing on the hooks, people clear.", 13f, color = Color.parseColor("#FFB74D")))
         statusView = text("", 13f, color = Color.parseColor("#80CBC4"))
         left.addView(statusView)
 
@@ -109,6 +110,11 @@ class MainActivity : Activity() {
         left.addView(row(portSpinner, button("Refresh") { Lab.attachAll(); refreshPorts() }))
 
         left.addView(text("2. Collect (read-only)", 15f, true))
+        left.addView(row(button("Run read-only check (about 3 min)") {
+            val p = port() ?: return@button
+            Lab.check(p) { saveToDownloads() }
+        }))
+        left.addView(text("Snapshot, ask for controls and probe 0–15 of every type, then the report saves to Downloads. Or run the steps one at a time:", 12f, color = Color.GRAY))
         left.addView(row(
             button("Snapshot") { port()?.let(Lab::snapshot) },
             button("Ask for controls") { port()?.let(Lab::pull) },
@@ -265,7 +271,8 @@ class MainActivity : Activity() {
             |Ports: $ports
             |
             """.trimMargin()
-        return name to head + "\n" + Lab.logText() + "\n"
+        val latest = Lab.latestValues()
+        return name to head + "\n" + Lab.logText() + "\n" + (if (latest.isNotEmpty()) "\n$latest\n" else "")
     }
 
     private fun share() {

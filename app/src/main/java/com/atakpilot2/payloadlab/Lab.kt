@@ -91,16 +91,24 @@ object Lab {
     /** Frames and status texts seen since a command was sent (see [send]). */
     @Volatile private var dataSince = 0
 
-    /** Logs [value] for [source] if it differs from the last one; counts repeats otherwise. */
-    private fun seen(source: String, value: String) {
+    /**
+     * Logs [value] for [source] if it differs from the last one; counts repeats otherwise. A [noisy]
+     * source (a status text with live readings) counts as changed only when its wording changes.
+     */
+    private fun seen(source: String, value: String, noisy: Boolean = false) {
         var repeated = 0
+        val cmp = if (noisy) Core.shape(value) else value
         val log = synchronized(last) {
-            if (last[source] == value) { repeats[source] = (repeats[source] ?: 0) + 1; false }
-            else { repeated = repeats.remove(source) ?: 0; last[source] = value; true }
+            if (last[source] == cmp) { repeats[source] = (repeats[source] ?: 0) + 1; false }
+            else { repeated = repeats.remove(source) ?: 0; last[source] = cmp; true }
         }
-        if (repeated > 0) note("($source: the previous value came $repeated more times)")
+        if (repeated > 0) note("($source: came $repeated more times" + (if (noisy) " with only its numbers changing)" else " unchanged)"))
         if (log) note("$source: $value")
+        if (noisy) synchronized(latest) { latest[source] = value }
     }
+
+    /** The latest value of each noisy source, for the report's end. */
+    private val latest = LinkedHashMap<String, String>()
 
     /** Starts listening on every port (once each). */
     @Synchronized
@@ -153,7 +161,7 @@ object Lab {
                 km.listen(KeyTools.createKey(info as DJIKeyInfo<Any>, c), this, true) { _, v: Any? ->
                     if (v == null) return@listen
                     if (name == "status text" || name == "data key") dataSince++
-                    seen("$p $name", fmt(v))
+                    seen("$p $name", fmt(v), noisy = name == "status text")
                 }
             }.onFailure { note("$p $name: can't listen (${it.message})") }
         }
@@ -225,8 +233,10 @@ object Lab {
     // ---------------- actions ----------------
 
     /** Reads every payload value the SDK offers for this port (read-only). */
-    fun snapshot(p: PayloadIndexType) = run("snapshot $p") {
-        val c = comp(p) ?: return@run note("$p: no component index")
+    fun snapshot(p: PayloadIndexType) = run("snapshot $p") { doSnapshot(p) }
+
+    private fun doSnapshot(p: PayloadIndexType) {
+        val c = comp(p) ?: return note("$p: no component index")
         note("== snapshot $p ==")
         val keys: List<Pair<String, DJIKeyInfo<*>>> = listOf(
             "connection" to DJIPayloadKey.KeyConnection,
@@ -287,8 +297,10 @@ object Lab {
     }
 
     /** Asks the payload to send its control lists (what ATAKPilot2 does). */
-    fun pull(p: PayloadIndexType) = run("ask for controls $p") {
-        val mgr = managers()[p] ?: return@run note("$p: no manager")
+    fun pull(p: PayloadIndexType) = run("ask for controls $p") { doPull(p) }
+
+    private fun doPull(p: PayloadIndexType) {
+        val mgr = managers()[p] ?: return note("$p: no manager")
         val err = awaitDone(40_000) { cb -> mgr.pullWidgetInfoFromPayload(cb) }
         note("ask for controls $p: ${err ?: "ok"}")
     }
@@ -305,7 +317,7 @@ object Lab {
     /** The last probe: type#index → value for each control that answered. */
     private val answered = LinkedHashMap<String, Pair<String, Int>>()
 
-    private fun read(c: ComponentIndexType, type: String, index: Int, timeoutMs: Long = 2500): Core.Read {
+    private fun read(c: ComponentIndexType, type: String, index: Int, timeoutMs: Long = 1500): Core.Read {
         val wt = runCatching { WidgetType.valueOf(type) }.getOrNull() ?: return Core.Read(type, index, null, "bad type")
         @Suppress("UNCHECKED_CAST")
         val key = KeyTools.createKey(DJIPayloadKey.KeyGetWidgetValue as DJIActionKeyInfo<WidgetValue, WidgetValue>, c)
@@ -317,20 +329,26 @@ object Lab {
      * Reads the value of each control number 0..[maxIndex] of each type in [types]. Read-only:
      * the payload is asked for a value, never told to change one.
      */
-    fun probe(p: PayloadIndexType, types: List<String>, maxIndex: Int) = run("probe $p") {
-        val c = comp(p) ?: return@run
+    fun probe(p: PayloadIndexType, types: List<String>, maxIndex: Int) = run("probe $p") { doProbe(p, types, maxIndex) }
+
+    private fun doProbe(p: PayloadIndexType, types: List<String>, maxIndex: Int) {
+        val c = comp(p) ?: return
         note("== probe $p: ${types.joinToString("/")} 0..$maxIndex (read-only) ==")
         val reads = ArrayList<Core.Read>()
-        var silentRun = 0
-        loop@ for (t in types) for (i in 0..maxIndex) {
-            if (cancel) break@loop
-            status("Probing $t #$i…")
-            val r = read(c, t, i)
-            reads += r
-            if (r.value != null) note("  $t #$i answered: ${r.value}")
-            // Twenty unanswered reads in a row from the start: the payload probably doesn't take reads.
-            silentRun = if (r.error?.startsWith("no answer") == true) silentRun + 1 else 0
-            if (silentRun >= 20 && reads.none { it.value != null }) { note("  20 reads in a row with no answer: stopping"); break@loop }
+        loop@ for (t in types) {
+            var silent = 0
+            for (i in 0..maxIndex) {
+                if (cancel) break@loop
+                status("Probing $t #$i…")
+                val r = read(c, t, i)
+                reads += r
+                if (r.value != null) note("  $t #$i answered: ${r.value}")
+                // Eight unanswered reads in a row with none answered for this type: on to the next type.
+                silent = if (r.value == null && r.error?.startsWith("no answer") == true) silent + 1 else 0
+                if (silent >= 8 && reads.none { it.type == t && it.value != null }) {
+                    note("  $t: 8 reads in a row with no answer, skipping the rest of this type"); break
+                }
+            }
         }
         synchronized(answered) {
             answered.clear()
@@ -340,6 +358,22 @@ object Lab {
         note("== end probe ==")
         status("Probe done")
     }
+
+    /**
+     * The whole read-only check in one go: snapshot, ask for controls, probe 0..15 of every type,
+     * then [onDone] (the screen saves the report). Nothing is sent that changes the payload.
+     */
+    fun check(p: PayloadIndexType, onDone: () -> Unit) = run("read-only check $p") {
+        note("==== READ-ONLY CHECK $p ====")
+        doSnapshot(p)
+        if (!cancel) doPull(p)
+        if (!cancel) doProbe(p, Core.TYPES, 15)
+        note("==== END READ-ONLY CHECK ====")
+        main.post(onDone)
+    }
+
+    /** The latest status texts (with their live readings), for the report. */
+    fun latestValues(): String = synchronized(latest) { latest.entries.joinToString("\n") { "${it.key} (latest): ${it.value}" } }
 
     private fun readAll(c: ComponentIndexType, also: Pair<String, Int>?): Map<String, Int?> {
         val targets = synchronized(answered) { answered.values.toMutableList() }

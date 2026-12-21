@@ -49,4 +49,13 @@ class CoreTest {
         assertEquals(listOf("RANGE#2: - → 50", "SWITCH#0: 0 → 1"), Core.diff(before, after))
         assertEquals(emptyList<String>(), Core.diff(before, before))
     }
+
+    @Test fun shapeIgnoresNumbersOnly() {
+        val a = "LED Temperature of Left :34℃\nGimbal Linkage : On\n [1/4] ▶:a.mp3"
+        val b = "LED Temperature of Left :33℃\nGimbal Linkage : On\n [1/4] ▶:a.mp3"
+        val c = "LED Temperature of Left :33℃\nGimbal Linkage : Off\n [1/4] ▶:a.mp3"
+        assertEquals(Core.shape(a), Core.shape(b))
+        assertTrue(Core.shape(a) != Core.shape(c))
+        assertEquals("v# x=# y=#", Core.shape("v1.5 x=-3 y=10"))
+    }
 }
