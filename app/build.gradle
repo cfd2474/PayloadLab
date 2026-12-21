@@ -1,0 +1,134 @@
+apply plugin: 'com.android.application'
+apply plugin: 'kotlin-android'
+
+def loadProps = { String name ->
+    def f = rootProject.file(name); def p = new Properties()
+    if (f.exists()) { f.withInputStream { p.load(it) } }
+    p
+}
+def keyProps = loadProps('keys.properties')
+def appKeys = loadProps('app-keys.properties')
+def djiKey = (appKeys.getProperty('AIRCRAFT_API_KEY') ?: '').trim()
+def releaseKey = ['STORE_FILE', 'STORE_PASSWORD', 'KEY_ALIAS', 'KEY_PASSWORD']
+    .collectEntries { [(it): keyProps.getProperty(it)?.trim()] }
+def hasReleaseKey = releaseKey.values().every { it } && file(releaseKey.STORE_FILE).exists()
+
+def v = new Properties()
+file('version.properties').withInputStream { v.load(it) }
+def vMajor = v.getProperty('VERSION_MAJOR').toInteger()
+def vMinor = v.getProperty('VERSION_MINOR').toInteger()
+def vPatch = v.getProperty('VERSION_PATCH').toInteger()
+
+def gitCommit() {
+    try {
+        def hash = ['git', 'rev-parse', '--short', 'HEAD'].execute(null, projectDir).text.trim()
+        def dirty = ['git', 'status', '--porcelain', '--untracked-files=no'].execute(null, projectDir).text.trim()
+        return hash ? hash + (dirty ? '-dirty' : '') : 'unknown'
+    } catch (ignored) { return 'unknown' }
+}
+
+android {
+    namespace "com.atakpilot2.payloadlab"
+    compileSdkVersion Integer.parseInt(project.ANDROID_COMPILE_SDK_VERSION)
+
+    defaultConfig {
+        applicationId "com.atakpilot2.payloadlab"
+        minSdkVersion Integer.parseInt(project.ANDROID_MIN_SDK_VERSION)
+        targetSdkVersion Integer.parseInt(project.ANDROID_TARGET_SDK_VERSION)
+        versionCode vMajor * 1000000 + vMinor * 1000 + vPatch
+        versionName "${vMajor}.${vMinor}.${vPatch}"
+        manifestPlaceholders["API_KEY"] = djiKey
+        buildConfigField "String", "GIT_COMMIT", "\"${gitCommit()}\""
+        buildConfigField "boolean", "HAS_DJI_KEY", djiKey ? "true" : "false"
+        ndk { abiFilters 'arm64-v8a' }
+    }
+
+    signingConfigs {
+        release {
+            if (hasReleaseKey) {
+                storeFile file(releaseKey.STORE_FILE)
+                storePassword releaseKey.STORE_PASSWORD
+                keyAlias releaseKey.KEY_ALIAS
+                keyPassword releaseKey.KEY_PASSWORD
+                enableV2Signing true
+                enableV3Signing true
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            // Not shrunk: the DJI SDK loads classes by name, and a diagnostic build should be plain.
+            minifyEnabled false
+            signingConfig hasReleaseKey ? signingConfigs.release : null
+        }
+    }
+
+    packagingOptions {
+        pickFirst 'lib/arm64-v8a/libc++_shared.so'
+        exclude 'META-INF/versions/9/OSGI-INF/MANIFEST.MF'
+        doNotStrip "*/*/libconstants.so"
+        doNotStrip "*/*/libdji_innertools.so"
+        doNotStrip "*/*/libdjibase.so"
+        doNotStrip "*/*/libDJICSDKCommon.so"
+        doNotStrip "*/*/libDJIFlySafeCore-CSDK.so"
+        doNotStrip "*/*/libdjifs_jni-CSDK.so"
+        doNotStrip "*/*/libDJIRegister.so"
+        doNotStrip "*/*/libdjisdk_jni.so"
+        doNotStrip "*/*/libDJIUpgradeCore.so"
+        doNotStrip "*/*/libDJIUpgradeJNI.so"
+        doNotStrip "*/*/libDJIWaypointV2Core-CSDK.so"
+        doNotStrip "*/*/libdjiwpv2-CSDK.so"
+        doNotStrip "*/*/libFlightRecordEngine.so"
+        doNotStrip "*/*/libvideo-framing.so"
+        doNotStrip "*/*/libwaes.so"
+        doNotStrip "*/*/libagora-rtsa-sdk.so"
+        doNotStrip "*/*/libc++.so"
+        doNotStrip "*/*/libc++_shared.so"
+        doNotStrip "*/*/libmrtc_28181.so"
+        doNotStrip "*/*/libmrtc_agora.so"
+        doNotStrip "*/*/libmrtc_core.so"
+        doNotStrip "*/*/libmrtc_core_jni.so"
+        doNotStrip "*/*/libmrtc_data.so"
+        doNotStrip "*/*/libmrtc_log.so"
+        doNotStrip "*/*/libmrtc_onvif.so"
+        doNotStrip "*/*/libmrtc_rtmp.so"
+        doNotStrip "*/*/libmrtc_rtsp.so"
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+    kotlinOptions { jvmTarget = JavaVersion.VERSION_1_8 }
+    lintOptions { checkReleaseBuilds false; abortOnError false }
+    buildFeatures { buildConfig true }
+    testOptions { unitTests.returnDefaultValues = true }
+}
+
+dependencies {
+    compileOnly deps.aircraftProvided
+    implementation deps.aircraft
+    // Libraries the DJI SDK loads at run time (as in ATAKPilot2).
+    implementation deps.appcompat
+    implementation deps.multidex
+    implementation deps.kotlinLib
+    implementation deps.ktxCore
+    implementation deps.okio
+    implementation deps.wire
+    implementation deps.rx3Android
+    implementation deps.rx3Kt
+    implementation deps.lifecycleRuntime
+    implementation deps.lifecycleProcess
+    implementation deps.lifecycleJava8
+    implementation(deps.dom) { transitive = false }
+    implementation deps.xcrash
+    implementation deps.lynx
+    testImplementation deps.junit
+}
+
+tasks.matching { it.name == 'packageRelease' }.configureEach {
+    doFirst {
+        if (!hasReleaseKey) throw new GradleException("No release signing key: fill keys.properties (see keys.properties.template).")
+    }
+}

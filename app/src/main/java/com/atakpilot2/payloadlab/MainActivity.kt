@@ -1,0 +1,299 @@
+package com.atakpilot2.payloadlab
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.ContentValues
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.os.Build
+import android.os.Bundle
+import android.provider.MediaStore
+import android.text.InputType
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Spinner
+import android.widget.TextView
+import android.widget.Toast
+import androidx.core.content.FileProvider
+import dji.v5.manager.aircraft.payload.PayloadIndexType
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+
+/**
+ * One screen: what the app knows (left) and the log that becomes the report (right).
+ * Reads are free; anything sent to the payload is confirmed first.
+ */
+class MainActivity : Activity() {
+
+    private val d by lazy { resources.displayMetrics.density }
+    private lateinit var statusView: TextView
+    private lateinit var logView: TextView
+    private lateinit var logScroll: ScrollView
+    private lateinit var portSpinner: Spinner
+    private var ports: List<PayloadIndexType> = emptyList()
+    private var shownLines = -1
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(build())
+        Lab.onChange = { refresh() }
+        if (Lab.registered) Lab.attachAll()
+        refresh()
+    }
+
+    override fun onDestroy() {
+        Lab.onChange = null
+        super.onDestroy()
+    }
+
+    // ---------------- layout ----------------
+
+    private fun px(v: Int) = (v * d).toInt()
+
+    private fun text(s: String, size: Float = 14f, bold: Boolean = false, color: Int = Color.parseColor("#ECEFF1")) =
+        TextView(this).apply {
+            text = s; textSize = size; setTextColor(color)
+            if (bold) typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, px(4), 0, px(2))
+        }
+
+    private fun button(label: String, onClick: () -> Unit) = Button(this).apply {
+        text = label; isAllCaps = false; textSize = 13f
+        setOnClickListener { onClick() }
+    }
+
+    private fun row(vararg views: View) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        for (v in views) addView(v, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+    }
+
+    private fun number(hint: String, initial: String) = EditText(this).apply {
+        this.hint = hint; setText(initial); inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED
+        textSize = 14f; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
+    }
+
+    private fun spinner(items: List<String>) = Spinner(this).apply {
+        adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, items)
+    }
+
+    private lateinit var probeType: Spinner
+    private lateinit var probeMax: EditText
+    private lateinit var sendType: Spinner
+    private lateinit var sendIndex: EditText
+    private lateinit var sendValue: EditText
+    private lateinit var rawHex: EditText
+    private lateinit var noteText: EditText
+
+    private fun build(): View {
+        val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(12), px(8), px(12), px(8)) }
+        left.addView(text("Payload Lab ${BuildConfig.VERSION_NAME} (${BuildConfig.GIT_COMMIT})", 18f, true))
+        left.addView(text("For decoding a payload's controls. Ground only · propellers off · nothing on the hooks · " +
+            "close DJI Pilot 2 and ATAKPilot2 first (only one app can use the aircraft).", 13f, color = Color.parseColor("#FFB74D")))
+        statusView = text("", 13f, color = Color.parseColor("#80CBC4"))
+        left.addView(statusView)
+
+        left.addView(text("1. Port", 15f, true))
+        portSpinner = Spinner(this)
+        left.addView(row(portSpinner, button("Refresh") { Lab.attachAll(); refreshPorts() }))
+
+        left.addView(text("2. Collect (read-only)", 15f, true))
+        left.addView(row(
+            button("Snapshot") { port()?.let(Lab::snapshot) },
+            button("Ask for controls") { port()?.let(Lab::pull) },
+            button("Fetch control file") { port()?.let(Lab::fetchFile) },
+        ))
+        probeType = spinner(listOf("All types") + Core.TYPES)
+        probeMax = number("highest number", "15")
+        left.addView(row(probeType, probeMax))
+        left.addView(row(
+            button("Probe (read-only)") {
+                val p = port() ?: return@button
+                val types = if (probeType.selectedItemPosition == 0) Core.TYPES else listOf(probeType.selectedItem as String)
+                val max = probeMax.text.toString().toIntOrNull()?.coerceIn(0, 63) ?: 15
+                Lab.probe(p, types, max)
+            },
+            button("Stop") { Lab.stop() },
+        ))
+
+        left.addView(text("3. Test one control (changes the payload)", 15f, true))
+        sendType = spinner(Core.TYPES)
+        sendIndex = number("number", "0")
+        sendValue = number("value", "1")
+        left.addView(row(sendType, sendIndex, sendValue))
+        left.addView(text("Button: value 1 = press. Switch: 1 on, 0 off. Slider: its value. List: the item's position from 0.", 12f, color = Color.GRAY))
+        left.addView(row(button("Send…") { confirmSend() }))
+        left.addView(text("What happened?", 13f, true))
+        left.addView(row(
+            button("Nothing") { Lab.note("OBSERVED: nothing happened") },
+            button("Something…") { observe() },
+        ))
+
+        left.addView(text("4. Raw data (advanced, changes the payload)", 15f, true))
+        rawHex = EditText(this).apply { hint = "hex bytes, e.g. 24 05 00 01 01 00 23"; textSize = 14f; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY) }
+        left.addView(rawHex)
+        left.addView(row(button("Send raw…") { confirmRaw() }))
+
+        left.addView(text("5. Notes and report", 15f, true))
+        noteText = EditText(this).apply { hint = "a note for the report"; textSize = 14f; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY) }
+        left.addView(noteText)
+        left.addView(row(
+            button("Add note") {
+                val t = noteText.text.toString().trim()
+                if (t.isNotEmpty()) { Lab.note("NOTE: $t"); noteText.setText("") }
+            },
+        ))
+        left.addView(row(
+            button("Share report") { share() },
+            button("Save to Downloads") { saveToDownloads() },
+            button("Clear log") { confirm("Clear the log?", "The report starts again from empty.") { Lab.clearLog() } },
+        ))
+
+        val leftScroll = ScrollView(this).apply { addView(left) }
+        logView = TextView(this).apply {
+            typeface = Typeface.MONOSPACE; textSize = 11f; setTextColor(Color.parseColor("#CFD8DC"))
+            setPadding(px(8), px(8), px(8), px(8)); setTextIsSelectable(true)
+        }
+        logScroll = ScrollView(this).apply { addView(logView); setBackgroundColor(Color.parseColor("#101418")) }
+
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.parseColor("#1B2126"))
+            addView(leftScroll, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+            addView(logScroll, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.3f))
+        }
+    }
+
+    // ---------------- state ----------------
+
+    private fun refresh() {
+        val busy = Lab.busy
+        statusView.text = buildString {
+            append(if (Lab.registered) "SDK registered" else "SDK not registered yet")
+            append(" · ${Lab.managers().size} payload ports")
+            if (busy != null) append(" · working: $busy")
+            append("\n").append(Lab.status())
+        }
+        val all = Lab.logText()
+        val n = all.length
+        if (n != shownLines) {
+            shownLines = n
+            logView.text = all
+            logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
+        }
+        if (ports.size != Lab.managers().size) refreshPorts()
+    }
+
+    private fun refreshPorts() {
+        val keep = port()
+        ports = Lab.managers().keys.toList()
+        portSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, ports.map { Lab.portLabel(it) })
+        keep?.let { k -> ports.indexOf(k).takeIf { it >= 0 }?.let { portSpinner.setSelection(it) } }
+        portSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {}
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+    }
+
+    private fun port(): PayloadIndexType? {
+        val p = ports.getOrNull(portSpinner.selectedItemPosition)
+        if (p == null) Toast.makeText(this, "No payload port yet: connect the aircraft and press Refresh.", Toast.LENGTH_LONG).show()
+        return p
+    }
+
+    // ---------------- dialogs ----------------
+
+    private fun confirm(title: String, message: String, ok: () -> Unit) {
+        AlertDialog.Builder(this).setTitle(title).setMessage(message)
+            .setPositiveButton("Yes") { _, _ -> ok() }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    private fun confirmSend() {
+        val p = port() ?: return
+        val type = sendType.selectedItem as String
+        val index = sendIndex.text.toString().toIntOrNull() ?: return toast("Enter the control number")
+        val value = sendValue.text.toString().toIntOrNull() ?: return toast("Enter a value")
+        confirm("Send to the payload?",
+            "${Lab.portLabel(p)}\n$type #$index = $value\n\nThis can make the payload act (a light, a hook release). " +
+                "Only on the ground, propellers off, nothing on the hooks, people clear.") {
+            Lab.send(p, type, index, value)
+        }
+    }
+
+    private fun confirmRaw() {
+        val p = port() ?: return
+        val bytes = Core.parseHex(rawHex.text.toString()) ?: return toast("Not valid hex bytes")
+        confirm("Send raw bytes to the payload?",
+            "${Lab.portLabel(p)}\n${Core.hex(bytes)}\n\nUnknown bytes can make a payload act. Only on the ground, propellers off, nothing on the hooks.") {
+            Lab.sendRaw(p, bytes)
+        }
+    }
+
+    private fun observe() {
+        val input = EditText(this).apply { hint = "e.g. light on, hook 1 opened, beeped" }
+        AlertDialog.Builder(this).setTitle("What happened?").setView(input)
+            .setPositiveButton("Add") { _, _ -> Lab.note("OBSERVED: ${input.text.toString().trim().ifEmpty { "something (no description)" }}") }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    private fun toast(s: String) { Toast.makeText(this, s, Toast.LENGTH_LONG).show() }
+
+    // ---------------- report ----------------
+
+    private fun report(): Pair<String, String> {
+        val utc = SimpleDateFormat("yyyy-MM-dd HH:mm:ss 'UTC'", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
+        val name = "payloadlab-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()) + ".txt"
+        val sdk = runCatching { dji.v5.manager.SDKManager.getInstance().sdkVersion }.getOrNull() ?: "?"
+        val ports = Lab.managers().keys.joinToString(", ") { Lab.portLabel(it) }
+        val head = """
+            |Payload Lab report
+            |App: ${BuildConfig.VERSION_NAME} (${BuildConfig.GIT_COMMIT}) · DJI SDK $sdk
+            |Device: ${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE}
+            |Time: ${utc.format(Date())}
+            |Ports: $ports
+            |
+            """.trimMargin()
+        return name to head + "\n" + Lab.logText() + "\n"
+    }
+
+    private fun share() {
+        val (name, body) = report()
+        val dir = File(cacheDir, "reports").apply { mkdirs() }
+        val f = File(dir, name).apply { writeText(body) }
+        val uri = FileProvider.getUriForFile(this, "$packageName.files", f)
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, name)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        runCatching { startActivity(Intent.createChooser(send, "Share report")) }
+            .onFailure { toast("No app to share with: use Save to Downloads") }
+    }
+
+    private fun saveToDownloads() {
+        val (name, body) = report()
+        if (Build.VERSION.SDK_INT < 29) return toast("Needs Android 10 or later: use Share report")
+        runCatching {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, name)
+                put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: error("no file")
+            contentResolver.openOutputStream(uri)!!.use { it.write(body.toByteArray()) }
+        }.onSuccess { toast("Saved to Downloads: $name") }
+            .onFailure { toast("Couldn't save: ${it.message}") }
+    }
+}

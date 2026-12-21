@@ -1,0 +1,3 @@
+# Copy to app-keys.properties (git-ignored) and fill in.
+# DJI Mobile SDK app key registered at developer.dji.com for package com.atakpilot2.payloadlab.
+AIRCRAFT_API_KEY=

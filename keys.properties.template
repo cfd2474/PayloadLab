@@ -1,0 +1,5 @@
+# Copy to keys.properties (git-ignored) to sign release builds. Without it, release builds fail.
+STORE_FILE=
+STORE_PASSWORD=
+KEY_ALIAS=
+KEY_PASSWORD=

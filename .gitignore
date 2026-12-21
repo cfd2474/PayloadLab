@@ -1,0 +1,11 @@
+.gradle/
+build/
+local.properties
+*.iml
+.idea/
+# DJI SDK key and release signing settings: kept out of git.
+app-keys.properties
+keys.properties
+*.jks
+*.keystore
+*.apk
