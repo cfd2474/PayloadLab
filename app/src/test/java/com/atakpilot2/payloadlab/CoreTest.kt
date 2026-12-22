@@ -68,6 +68,29 @@ class CoreTest {
         assertTrue(Core.scanTable(gl60()), Core.scanTable(gl60()).startsWith("Accepted: 13 of 85"))
     }
 
+    @Test fun lightIsOnForWhatShowedNothingAndForTheRest() {
+        fun sw(n: Int) = Core.Control("SWITCH", n)
+        val rest = listOf(Core.Control("BUTTON", 9), Core.Control("RANGE", 2))
+        // The GL60 Plus as tested on 2026-12-22.
+        val said = linkedMapOf(sw(0) to "Light on", sw(1) to "Flashing / strobe", sw(3) to "Light on: same light", sw(10) to "Nothing visible", sw(11) to "Nothing visible")
+        assertEquals((listOf(sw(10), sw(11)) + rest).map { Core.Step(it, sw(0)) }, Core.afterSwitches(said, rest))
+        // No light: nothing is repeated.
+        assertEquals(rest.map { Core.Step(it, null) }, Core.afterSwitches(mapOf(sw(10) to "Nothing visible"), rest))
+        assertEquals(emptyList<Core.Step>(), Core.afterSwitches(emptyMap(), emptyList()))
+    }
+
+    @Test fun aLockIsTriedForWhatShowedNothing() {
+        val lock = Core.Control("SWITCH", 0)
+        val hooks = listOf(Core.Control("BUTTON", 1), Core.Control("BUTTON", 2))
+        // A drop kit whose hooks only turn with its lock switch on.
+        val said = linkedMapOf(lock to "Nothing visible", hooks[0] to "Nothing visible", hooks[1] to "Nothing visible: maybe a click")
+        assertEquals(hooks.map { Core.Step(it, null) }, Core.afterSwitches(mapOf(lock to "Nothing visible"), hooks))
+        assertEquals(hooks.map { Core.Step(it, lock) }, Core.afterAll(said))
+        // The hooks already turned, or a light was found: no second try.
+        assertEquals(emptyList<Core.Step>(), Core.afterAll(mapOf(lock to "Nothing visible", hooks[0] to "Moved")))
+        assertEquals(emptyList<Core.Step>(), Core.afterAll(said + (Core.Control("SWITCH", 3) to "Light on")))
+    }
+
     @Test fun recognisesARefusal() {
         assertTrue(Core.isRefusal(minus7))
         assertTrue(!Core.isRefusal("SYSTEM_ERROR PAYLOAD.SetWidgetValue:-77"))

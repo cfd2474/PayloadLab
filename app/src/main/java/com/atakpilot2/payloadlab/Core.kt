@@ -72,6 +72,38 @@ object Core {
     /** The value a control is left at after its test. */
     fun restValue(type: String): Int = scanValue(type)
 
+    const val NOTHING = "Nothing visible"
+    const val LIGHT = "Light on"
+
+    /** One test: work [control], with the switch [with] turned on first if there is one. */
+    data class Step(val control: Control, val with: Control?)
+
+    private fun light(answers: Map<Control, String>): Control? =
+        answers.entries.firstOrNull { it.key.type == "SWITCH" && it.value.startsWith(LIGHT) }?.key
+
+    /**
+     * The tests left once every switch had its turn. If one of them was the light, brightness and
+     * power only show while it's on: so it's on for the [rest], and for a second try of each
+     * switch that showed nothing.
+     */
+    fun afterSwitches(answers: Map<Control, String>, rest: List<Control>): List<Step> {
+        val light = light(answers) ?: return rest.map { Step(it, null) }
+        val again = answers.filter { it.key.type == "SWITCH" && it.value.startsWith(NOTHING) }.keys
+        return (again + rest).map { Step(it, light) }
+    }
+
+    /**
+     * A last try once everything had its turn, for a payload with no light: a switch that showed
+     * nothing may be a lock (as on the FT30 drop kit), so the other controls that showed nothing
+     * are worked again with the first such switch on.
+     */
+    fun afterAll(answers: Map<Control, String>): List<Step> {
+        if (light(answers) != null) return emptyList()
+        val nothing = answers.filter { it.value.startsWith(NOTHING) }.keys
+        val lock = nothing.firstOrNull { it.type == "SWITCH" } ?: return emptyList()
+        return (nothing - lock).map { Step(it, lock) }
+    }
+
     /** One command of the scan: accepted ([error] null) or not, and how long the answer took. */
     data class Try(val type: String, val index: Int, val error: String?, val ms: Long)
 

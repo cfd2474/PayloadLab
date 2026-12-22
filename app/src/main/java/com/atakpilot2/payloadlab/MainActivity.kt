@@ -16,7 +16,6 @@ import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
-import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -264,7 +263,6 @@ class MainActivity : Activity() {
 
     /** The last scan: its port and controls. */
     private var scanned: Pair<PayloadIndexType, List<Core.Control>>? = null
-    private val leftOn = ArrayList<Core.Control>()
 
     private fun confirmFind() {
         val p = port() ?: return
@@ -290,51 +288,67 @@ class MainActivity : Activity() {
         b.show()
     }
 
+    /** What the tester said about each control in this test. */
+    private val answers = LinkedHashMap<Core.Control, String>()
+
     private fun startTest() {
         val (p, controls) = scanned ?: return toast("Run Find controls first")
         if (controls.isEmpty()) return toast("The last scan found no controls")
         if (Lab.busy != null) return toast("Busy: ${Lab.busy}")
-        leftOn.clear()
-        testNext(p, controls, 0)
+        answers.clear()
+        val (switches, rest) = controls.partition { it.type == "SWITCH" }
+        val rounds = ArrayDeque<() -> List<Core.Step>>()
+        rounds += { Core.afterSwitches(answers, rest) }
+        rounds += { Core.afterAll(answers) }
+        testNext(p, switches.map { Core.Step(it, null) }, rounds, null)
     }
 
-    private fun testNext(p: PayloadIndexType, list: List<Core.Control>, i: Int) {
-        if (i >= list.size) return endTest(p)
-        toast("Testing ${list[i]} (${i + 1} of ${list.size}): watch the payload")
-        Lab.exercise(p, list[i]) { changes -> if (!isFinishing && !isDestroyed) askWhat(p, list, i, changes) }
+    /**
+     * Runs the first of [steps]; once they're done, those of the next round. [on] is the switch the
+     * last step kept on; it goes off at the end.
+     */
+    private fun testNext(p: PayloadIndexType, steps: List<Core.Step>, rounds: ArrayDeque<() -> List<Core.Step>>, on: Core.Control?) {
+        val s = steps.firstOrNull()
+        if (s == null) {
+            val more = rounds.removeFirstOrNull() ?: return endTest(p, on)
+            return testNext(p, more(), rounds, on)
+        }
+        toast("Testing ${s.control}: watch the payload")
+        Lab.exercise(p, s.control, s.with) { changes -> if (!isFinishing && !isDestroyed) askWhat(p, steps, rounds, changes) }
     }
 
-    private fun askWhat(p: PayloadIndexType, list: List<Core.Control>, i: Int, changes: List<String>) {
-        val c = list[i]
+    private fun askWhat(p: PayloadIndexType, steps: List<Core.Step>, rounds: ArrayDeque<() -> List<Core.Step>>, changes: List<String>) {
+        val c = steps[0].control
+        val with = steps[0].with
         val other = "Something else (describe below)"
-        val choices = listOf("Nothing visible", "Light on", "Flashing / strobe", "Brighter or dimmer", "Red / blue lights",
+        val choices = listOf(Core.NOTHING, Core.LIGHT, "Flashing / strobe", "Brighter or dimmer", "Red / blue lights",
             "Moved", "Sound", "Hook or release", other)
         val pick = spinner(choices)
         val words = EditText(this).apply { hint = "details (optional)" }
-        val keep = CheckBox(this).apply { text = "Leave it on for the next controls (e.g. the light, to see its brightness)" }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(px(20), px(8), px(20), 0)
             if (changes.isNotEmpty()) addView(TextView(context).apply { text = "The payload reported:\n" + changes.joinToString("\n") })
             addView(pick); addView(words)
-            if (c.type == "SWITCH") addView(keep)
         }
-        AlertDialog.Builder(this).setTitle("$c (${i + 1} of ${list.size}): what happened?")
-            .setMessage("The app sent ${Core.testValues(c.type).joinToString(", then ")}.")
+        AlertDialog.Builder(this).setTitle("$c: what happened?")
+            .setMessage("The app sent ${Core.testValues(c.type).joinToString(", then ")}" +
+                (if (with != null) ", with $with on. Did anything change?" else "."))
             .setView(ScrollView(this).apply { addView(box) }).setCancelable(false)
             .setPositiveButton("Next") { _, _ ->
                 val detail = words.text.toString().trim()
                 val chosen = choices[pick.selectedItemPosition]
-                val what = (if (chosen == other) "Something else" else chosen) + if (detail.isEmpty()) "" else ": $detail"
-                if (keep.isChecked) leftOn += c
-                Lab.settle(p, c, what, keep.isChecked) { testNext(p, list, i + 1) }
+                val what = (if (chosen == other) "Something else" else chosen) + (if (with != null) " (with $with on)" else "") +
+                    if (detail.isEmpty()) "" else ": $detail"
+                answers[c] = what
+                Lab.settle(p, c, what) { testNext(p, steps.drop(1), rounds, with) }
             }
-            .setNeutralButton("Again") { _, _ -> testNext(p, list, i) }
-            .setNegativeButton("Finish") { _, _ -> leftOn += c; endTest(p) }
+            .setNeutralButton("Again") { _, _ -> testNext(p, steps, rounds, with) }
+            .setNegativeButton("Finish") { _, _ -> endTest(p, with, c) }
             .show()
     }
 
-    private fun endTest(p: PayloadIndexType) {
-        Lab.restAll(p, leftOn.toList()) { leftOn.clear(); saveToDownloads() }
+    private fun endTest(p: PayloadIndexType, vararg on: Core.Control?) {
+        Lab.restAll(p, on.filterNotNull()) { saveToDownloads() }
     }
 
     private fun observe() {

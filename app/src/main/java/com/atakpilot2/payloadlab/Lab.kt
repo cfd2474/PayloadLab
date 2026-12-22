@@ -460,12 +460,21 @@ object Lab {
         next = { onDone(controls) }
     }
 
-    /** Works one control (on, or a slider through its range), then [onDone] asks what happened. */
-    fun exercise(p: PayloadIndexType, c: Core.Control, onDone: (List<String>) -> Unit) = run("test $c") {
+    /**
+     * Works one control (on, or a slider through its range), with the switch [with] on first if given;
+     * then [onDone] asks what happened.
+     */
+    fun exercise(p: PayloadIndexType, c: Core.Control, with: Core.Control?, onDone: (List<String>) -> Unit) = run("test $c") {
         val mgr = managers()[p] ?: return@run note("$p: no manager")
         if (!grounded()) return@run
         status("Testing $c: watch the payload")
-        note("== TEST $c ==")
+        note("== TEST $c" + (if (with != null) " with $with on" else "") + " ==")
+        if (with != null) {
+            // Sent every time: another control may have switched it off.
+            val r = trySend(mgr, with.type, with.index, 1)
+            note("  $with = 1: ${r.error ?: "accepted"} (${r.ms} ms)")
+            Thread.sleep(1500)
+        }
         val before = statusOf(p)
         dataSince = 0
         for (v in Core.testValues(c.type)) {
@@ -479,11 +488,11 @@ object Lab {
         next = { onDone(changes) }
     }
 
-    /** Records what [c] did and, unless [leaveOn], puts it back to rest; then [onDone]. */
-    fun settle(p: PayloadIndexType, c: Core.Control, what: String, leaveOn: Boolean, onDone: () -> Unit) = run("settle $c") {
-        note("OBSERVED $c: $what" + if (leaveOn) " (left on)" else "")
+    /** Records what [c] did and puts it back to rest; then [onDone]. */
+    fun settle(p: PayloadIndexType, c: Core.Control, what: String, onDone: () -> Unit) = run("settle $c") {
+        note("OBSERVED $c: $what")
         synchronized(found) { found[c] = what }
-        if (!leaveOn) rest(p, c)
+        rest(p, c)
         next = onDone
     }
 
@@ -494,7 +503,7 @@ object Lab {
         note("  $c back to ${Core.restValue(c.type)}: ${r.error ?: "accepted"}")
     }
 
-    /** Puts the controls left on during the test back to rest; then [onDone]. */
+    /** Puts the controls that may still be on (a light or lock) back to rest; then [onDone]. */
     fun restAll(p: PayloadIndexType, left: List<Core.Control>, onDone: () -> Unit) = run("switch off") {
         left.forEach { rest(p, it) }
         status("Control test finished")
