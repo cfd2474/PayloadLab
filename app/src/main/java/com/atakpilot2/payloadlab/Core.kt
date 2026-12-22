@@ -54,6 +54,91 @@ object Core {
         return sb.toString()
     }
 
+    // ---------------- finding controls by sending to them ----------------
+
+    /** The order controls are tested in: switches first, so a light can be on for its sliders. */
+    val TEST_ORDER = listOf("SWITCH", "BUTTON", "RANGE", "LIST", "INPUT")
+
+    /** What the scan sends each number to see if it's there: off, first item, or a slider's middle. */
+    fun scanValue(type: String): Int = if (type == "RANGE") 50 else 0
+
+    /** The values that make a control do something, in order. */
+    fun testValues(type: String): List<Int> = when (type) {
+        "RANGE" -> listOf(0, 100)
+        "LIST" -> listOf(1, 2)
+        else -> listOf(1)
+    }
+
+    /** The value a control is left at after its test. */
+    fun restValue(type: String): Int = scanValue(type)
+
+    /** One command of the scan: accepted ([error] null) or not, and how long the answer took. */
+    data class Try(val type: String, val index: Int, val error: String?, val ms: Long)
+
+    /** A control the payload has. */
+    data class Control(val type: String, val index: Int) { override fun toString() = key(type, index) }
+
+    /** The payload's own "I have no such control" (seen from the GL60 Plus). */
+    fun isRefusal(error: String?): Boolean = error != null && Regex("SetWidgetValue:-7(?!\\d)").containsMatchIn(error)
+
+    /** The controls that accepted a command, in [TEST_ORDER]; one per number. */
+    fun controls(tries: List<Try>): List<Control> = tries.filter { it.error == null }
+        .groupBy { it.index }.values
+        .map { l -> l.minByOrNull { TEST_ORDER.indexOf(it.type) }!! }
+        .sortedWith(compareBy({ TEST_ORDER.indexOf(it.type) }, { it.index }))
+        .map { Control(it.type, it.index) }
+
+    /** Numbers that accepted more than one type, so their type is a guess. */
+    fun ambiguous(tries: List<Try>): Map<Int, List<String>> = tries.filter { it.error == null }
+        .groupBy({ it.index }, { it.type }).filter { it.value.size > 1 }.toSortedMap()
+
+    /** What the scan shows, in one sentence. */
+    fun verdict(tries: List<Try>): String {
+        if (tries.isEmpty()) return "Nothing was sent."
+        val ok = tries.count { it.error == null }
+        val refused = tries.count { isRefusal(it.error) }
+        val median = tries.map { it.ms }.sorted()[tries.size / 2]
+        return when {
+            ok == tries.size -> "Every command was accepted, so the answers don't show which controls are real: test them by watching the payload."
+            ok > 0 -> "The payload accepts commands: ${controls(tries).size} controls found."
+            refused == tries.size -> "Every command was refused (-7, median $median ms): " +
+                (if (median >= LOCAL_MS) "the round trip suggests the payload answered, but it has none of these controls."
+                else "too quick for a round trip, so the SDK probably refused them itself.")
+            tries.all { it.error?.startsWith("no answer") == true } -> "No command got an answer: the payload doesn't handle control commands on this port."
+            median < LOCAL_MS -> "The SDK refused the commands itself (median $median ms): nothing reached the payload."
+            else -> "No command was accepted (median $median ms): see the errors above."
+        }
+    }
+
+    /** Quicker than this can't be a round trip to the payload (the GL60 Plus takes 37-155 ms). */
+    const val LOCAL_MS = 20L
+
+    /** The scan as a table: accepted controls, then the errors counted by kind. */
+    fun scanTable(tries: List<Try>): String {
+        val sb = StringBuilder("Accepted: ${tries.count { it.error == null }} of ${tries.size}\n")
+        for (t in TEST_ORDER) {
+            val l = tries.filter { it.type == t && it.error == null }
+            if (l.isNotEmpty()) sb.append("  $t: ${l.joinToString(", ") { "#${it.index} (${it.ms} ms)" }}\n")
+        }
+        for ((n, types) in ambiguous(tries)) sb.append("  #$n accepted several types (${types.joinToString("/")}): its type is a guess\n")
+        for ((e, l) in tries.filter { it.error != null }.groupBy { it.error!! }.entries.sortedByDescending { it.value.size }) {
+            val ms = l.map { it.ms }.sorted()
+            sb.append("  $e: ${l.size} (${ms.first()}-${ms.last()} ms)\n")
+        }
+        return sb.toString()
+    }
+
+    /** The lines of a status text that changed, as "old → new". */
+    fun textChanges(before: String?, after: String?): List<String> {
+        if (before == after) return emptyList()
+        val a = before.orEmpty().lines().map { it.trim() }
+        val b = after.orEmpty().lines().map { it.trim() }
+        return (0 until maxOf(a.size, b.size)).mapNotNull { i ->
+            val x = a.getOrElse(i) { "" }; val y = b.getOrElse(i) { "" }
+            if (x == y) null else "${x.ifEmpty { "(nothing)" }} → ${y.ifEmpty { "(nothing)" }}"
+        }
+    }
+
     /** What changed between two sets of readings (type#index → value). */
     fun diff(before: Map<String, Int?>, after: Map<String, Int?>): List<String> {
         val keys = (before.keys + after.keys).toSortedSet()

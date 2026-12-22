@@ -4,12 +4,17 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import dji.sdk.keyvalue.key.DJIActionKeyInfo
+import dji.sdk.keyvalue.key.DJIFlightControllerKey
 import dji.sdk.keyvalue.key.DJIKeyInfo
+import dji.sdk.keyvalue.key.DJIOnboardKey
 import dji.sdk.keyvalue.key.DJIPayloadKey
+import dji.sdk.keyvalue.key.DJIProductKey
 import dji.sdk.keyvalue.key.KeyTools
 import dji.sdk.keyvalue.value.base.DJIValue
 import dji.sdk.keyvalue.value.common.ComponentIndexType
 import dji.sdk.keyvalue.value.common.EmptyMsg
+import dji.sdk.keyvalue.value.mop.PipelineDeviceType
+import dji.sdk.keyvalue.value.mop.TransmissionControlType
 import dji.sdk.keyvalue.value.payload.WidgetType
 import dji.sdk.keyvalue.value.payload.WidgetValue
 import dji.v5.common.callback.CommonCallbacks
@@ -22,6 +27,7 @@ import dji.v5.manager.aircraft.payload.listener.PayloadBasicInfoListener
 import dji.v5.manager.aircraft.payload.listener.PayloadDataListener
 import dji.v5.manager.aircraft.payload.listener.PayloadWidgetInfoListener
 import dji.v5.manager.interfaces.IPayloadManager
+import dji.v5.manager.mop.PipelineManager
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -31,7 +37,8 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Everything the app does with a payload. Reads (listeners, snapshot, probe) never change the
- * payload; only [send] and [sendRaw] do, and the screen asks before each one.
+ * payload; [findControls], [exercise], [send] and [sendRaw] do. The screen asks before each kind,
+ * and none of them runs with the motors on (see [grounded]).
  * Every step is written to the log, which becomes the report.
  */
 object Lab {
@@ -216,7 +223,11 @@ object Lab {
     }
 
     private fun errText(e: IDJIError): String =
-        listOfNotNull(e.errorCode(), e.description()?.takeIf { it.isNotBlank() }).joinToString(" ").ifEmpty { e.toString() }
+        listOfNotNull(e.errorCode(), e.innerCode()?.takeIf { it.isNotBlank() && it != "null" }, e.description()?.takeIf { it.isNotBlank() })
+            .joinToString(" ").ifEmpty { e.toString() }
+
+    /** Set by a job to run on the main thread once the job is over, when a new one can start. */
+    @Volatile private var next: (() -> Unit)? = null
 
     /** Runs [job] on the worker thread, one at a time, showing [what] as busy. */
     private fun run(what: String, job: () -> Unit) {
@@ -224,7 +235,11 @@ object Lab {
         busy = what; cancel = false; changed()
         worker.execute {
             try { job() } catch (t: Throwable) { note("$what failed: ${t.javaClass.simpleName}: ${t.message}") }
-            finally { busy = null; changed() }
+            finally {
+                val then = next
+                next = null; busy = null; changed()
+                then?.let { main.post(it) }
+            }
         }
     }
 
@@ -277,6 +292,11 @@ object Lab {
             "alarm prompt" to DJIPayloadKey.KeyAlarmEnhancePrompt,
             "video channel" to DJIPayloadKey.KeyIsMaVideoChannelSupport,
         )
+        readKeys(keys, c, 3000)
+        note("== end snapshot ==")
+    }
+
+    private fun readKeys(keys: List<Pair<String, DJIKeyInfo<*>>>, c: ComponentIndexType, timeoutMs: Long) {
         val km = KeyManager.getInstance()
         for ((name, info) in keys) {
             if (cancel) break
@@ -286,14 +306,13 @@ object Lab {
             val cached = runCatching { km.getValue(key) }.getOrNull()
             // The SDK's getValue(key, default) and getValue(key, callback) clash for Any: pick the callback one.
             val read: (dji.sdk.keyvalue.key.DJIKey<Any>, CommonCallbacks.CompletionCallbackWithParam<Any>) -> Unit = km::getValue
-            val o = await<Any>(3000) { cb -> read(key, cb) }
+            val o = await<Any>(timeoutMs) { cb -> read(key, cb) }
             note("  $name: " + when {
                 o.value != null -> fmt(o.value)
                 cached != null -> "${fmt(cached)} (cached; fresh read: ${o.error})"
                 else -> "— (${o.error ?: "null"})"
             })
         }
-        note("== end snapshot ==")
     }
 
     /** Asks the payload to send its control lists (what ATAKPilot2 does). */
@@ -369,7 +388,171 @@ object Lab {
         if (!cancel) doPull(p)
         if (!cancel) doProbe(p, Core.TYPES, 15)
         note("==== END READ-ONLY CHECK ====")
-        main.post(onDone)
+        next = onDone
+    }
+
+    // ---------------- finding controls by sending to them ----------------
+
+    /** The aircraft model, for the report. */
+    fun aircraft(): String =
+        runCatching { KeyManager.getInstance().getValue(KeyTools.createKey(DJIProductKey.KeyProductType))?.name }.getOrNull() ?: "unknown"
+
+    /** False, with a note, if the aircraft says its motors are on or it's flying: nothing is sent then. */
+    private fun grounded(): Boolean {
+        val km = KeyManager.getInstance()
+        fun on(k: DJIKeyInfo<Boolean>) = runCatching { km.getValue(KeyTools.createKey(k)) }.getOrNull() == true
+        val stop = on(DJIFlightControllerKey.KeyAreMotorsOn) || on(DJIFlightControllerKey.KeyIsFlying)
+        if (stop) { note("NOT SENT: the motors are on. Land and stop them first."); status("Motors are on: nothing sent") }
+        return !stop
+    }
+
+    private fun statusOf(p: PayloadIndexType): String? = synchronized(latest) { latest["$p status text"] }
+
+    /** Sends one value; the answer and how long it took. */
+    private fun trySend(mgr: IPayloadManager, type: String, index: Int, value: Int): Core.Try {
+        val t0 = android.os.SystemClock.elapsedRealtime()
+        val err = awaitDone(3000) { cb -> mgr.setWidgetValue(WidgetValue(WidgetType.valueOf(type), index, value), cb) }
+        return Core.Try(type, index, err, android.os.SystemClock.elapsedRealtime() - t0)
+    }
+
+    /** What each tested control did, in the tester's words; printed at the top of the report. */
+    private val found = LinkedHashMap<Core.Control, String>()
+    fun foundTable(): String = synchronized(found) {
+        if (found.isEmpty()) "" else "CONTROLS FOUND\n" + found.entries.joinToString("\n") { "  ${it.key}: ${it.value}" }
+    }
+
+    /**
+     * Finds the payload's controls without its control file. The SDK refuses to READ a control it
+     * has no file for, but it passes a COMMAND on, and the payload accepts it only if it has a
+     * control of that number and type (how the GL60 Plus was decoded). So every number 0..[maxIndex]
+     * gets a mild value as each type. [onDone] gets the controls found, on the main thread.
+     */
+    fun findControls(p: PayloadIndexType, maxIndex: Int, onDone: (List<Core.Control>) -> Unit) = run("find controls $p") {
+        val mgr = managers()[p] ?: return@run note("$p: no manager")
+        if (!grounded()) return@run
+        note("==== FIND CONTROLS ${portLabel(p)}, aircraft ${aircraft()} ====")
+        note("sending ${Core.TEST_ORDER.joinToString(", ") { "$it=${Core.scanValue(it)}" }} to #0..#$maxIndex")
+        val tries = ArrayList<Core.Try>()
+        var silent = 0
+        scan@ for (i in 0..maxIndex) {
+            if (!grounded()) break
+            for (t in Core.TEST_ORDER) {
+                if (cancel) break@scan
+                status("Finding controls: #$i of $maxIndex, ${tries.count { it.error == null }} found…")
+                val before = statusOf(p)
+                val r = trySend(mgr, t, i, Core.scanValue(t))
+                tries += r
+                Thread.sleep(if (r.error == null) 1200 else 150)
+                if (r.error == null) {
+                    note("  ${Core.key(t, i)} accepted ${Core.scanValue(t)} in ${r.ms} ms")
+                    Core.textChanges(before, statusOf(p)).forEach { note("    status text: $it") }
+                }
+                silent = if (r.error?.startsWith("no answer") == true) silent + 1 else 0
+                if (silent >= 12) { note("  12 commands in a row with no answer: stopping"); break@scan }
+            }
+        }
+        note(Core.scanTable(tries).trimEnd())
+        note("RESULT: ${Core.verdict(tries)}")
+        note("==== END FIND CONTROLS ====")
+        status(Core.verdict(tries))
+        val controls = Core.controls(tries)
+        synchronized(found) { found.clear(); controls.forEach { found[it] = "accepted, not tested" } }
+        next = { onDone(controls) }
+    }
+
+    /** Works one control (on, or a slider through its range), then [onDone] asks what happened. */
+    fun exercise(p: PayloadIndexType, c: Core.Control, onDone: (List<String>) -> Unit) = run("test $c") {
+        val mgr = managers()[p] ?: return@run note("$p: no manager")
+        if (!grounded()) return@run
+        status("Testing $c: watch the payload")
+        note("== TEST $c ==")
+        val before = statusOf(p)
+        dataSince = 0
+        for (v in Core.testValues(c.type)) {
+            val r = trySend(mgr, c.type, c.index, v)
+            note("  $c = $v: ${r.error ?: "accepted"} (${r.ms} ms)")
+            Thread.sleep(2000)
+        }
+        val changes = Core.textChanges(before, statusOf(p))
+        changes.forEach { note("  status text: $it") }
+        note("  payload messages meanwhile: $dataSince")
+        next = { onDone(changes) }
+    }
+
+    /** Records what [c] did and, unless [leaveOn], puts it back to rest; then [onDone]. */
+    fun settle(p: PayloadIndexType, c: Core.Control, what: String, leaveOn: Boolean, onDone: () -> Unit) = run("settle $c") {
+        note("OBSERVED $c: $what" + if (leaveOn) " (left on)" else "")
+        synchronized(found) { found[c] = what }
+        if (!leaveOn) rest(p, c)
+        next = onDone
+    }
+
+    private fun rest(p: PayloadIndexType, c: Core.Control) {
+        val mgr = managers()[p] ?: return
+        if (!grounded()) return
+        val r = trySend(mgr, c.type, c.index, Core.restValue(c.type))
+        note("  $c back to ${Core.restValue(c.type)}: ${r.error ?: "accepted"}")
+    }
+
+    /** Puts the controls left on during the test back to rest; then [onDone]. */
+    fun restAll(p: PayloadIndexType, left: List<Core.Control>, onDone: () -> Unit) = run("switch off") {
+        left.forEach { rest(p, it) }
+        status("Control test finished")
+        next = onDone
+    }
+
+    /**
+     * The other ways a payload's program can talk to an app: the onboard-device keys, and DJI's
+     * data pipeline (MOP) on the channels DJI's sample programs use. Listens only.
+     */
+    fun sideChannels(p: PayloadIndexType) = run("side channels $p") {
+        val c = comp(p) ?: return@run note("$p: no component index")
+        note("== side channels $p ==")
+        readKeys(listOf(
+            "onboard connection" to DJIOnboardKey.KeyConnection,
+            "onboard product name" to DJIOnboardKey.KeyOnboardProductName,
+            "onboard product type" to DJIOnboardKey.KeyOnboardProductType,
+            "onboard serial" to DJIOnboardKey.KeyPayloadSerialNumber,
+            "onboard firmware" to DJIOnboardKey.KeyPayloadFirmwareVersion,
+            "onboard status text" to DJIOnboardKey.KeyDataFloatHintMsgFromPayload,
+            "onboard main controls" to DJIOnboardKey.KeyMainInterfaceWidget,
+            "onboard settings controls" to DJIOnboardKey.KeyConfigInterfaceWidget,
+            "onboard control files" to DJIOnboardKey.KeyWidgetInfoSet,
+        ), c, 2000)
+        pipes@ for (dev in listOf(PipelineDeviceType.PAYLOAD, PipelineDeviceType.ONBOARD))
+            for (id in listOf(49152, 49153))
+                for (tr in listOf(TransmissionControlType.STABLE, TransmissionControlType.UNRELIABLE)) {
+                    if (cancel) break@pipes
+                    status("Data pipeline $dev $id $tr…")
+                    val out = pipe(c, dev, id, tr)
+                    note("  pipeline $dev $id $tr: ${out ?: "no answer in 8 s"}")
+                    if (out == null) { note("  the pipeline call is stuck: skipping the rest"); break@pipes }
+                }
+        note("== end side channels ==")
+        status("Side channels done")
+    }
+
+    /** Connects one pipeline, reads once, disconnects. DJI's calls block, so they get their own thread; null if stuck. */
+    private fun pipe(c: ComponentIndexType, dev: PipelineDeviceType, id: Int, tr: TransmissionControlType): String? {
+        val done = CountDownLatch(1)
+        var out: String? = null
+        Thread({
+            out = runCatching {
+                val pm = PipelineManager.getInstance()
+                val err: IDJIError? = pm.connectPipeline(c, id, dev, tr)
+                if (err != null) "not open (${errText(err)})"
+                else try {
+                    val buf = ByteArray(19004)
+                    val r = pm.pipelines[id]?.readData(buf)
+                    val n = r?.length ?: 0
+                    val head = buf.copyOf(n.coerceIn(0, 256))
+                    if (n > 0) "OPEN, sent $n bytes: ${Core.hex(head)} | ${Core.ascii(head)}"
+                    else "OPEN, nothing received (${r?.error?.let(::errText) ?: "empty"})"
+                } finally { pm.disconnectPipeline(c, id, dev, tr) }
+            }.getOrElse { "failed: ${it.javaClass.simpleName}: ${it.message}" }
+            done.countDown()
+        }, "pipeline-$id").apply { isDaemon = true }.start()
+        return if (done.await(8, TimeUnit.SECONDS)) out else null
     }
 
     /** The latest status texts (with their live readings), for the report. */
@@ -389,6 +572,7 @@ object Lab {
         val c = comp(p) ?: return@run
         val mgr = managers()[p] ?: return@run note("$p: no manager")
         val wt = runCatching { WidgetType.valueOf(type) }.getOrNull() ?: return@run note("bad type $type")
+        if (!grounded()) return@run
         note("== SEND $p $type #$index = $value ==")
         val before = readAll(c, type to index)
         note("  before: ${before.entries.joinToString(", ") { "${it.key}=${it.value ?: "-"}" }.ifEmpty { "(nothing readable)" }}")
@@ -414,6 +598,7 @@ object Lab {
     /** Sends raw bytes on the payload's data channel. Changes the payload: the screen confirms first. */
     fun sendRaw(p: PayloadIndexType, bytes: ByteArray) = run("send raw bytes") {
         val mgr = managers()[p] ?: return@run note("$p: no manager")
+        if (!grounded()) return@run
         note("== SEND RAW $p: ${Core.hex(bytes)} ==")
         dataSince = 0
         val err = awaitDone(5000) { cb -> mgr.sendDataToPayload(bytes, cb) }

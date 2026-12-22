@@ -50,6 +50,54 @@ class CoreTest {
         assertEquals(emptyList<String>(), Core.diff(before, before))
     }
 
+    private val minus7 = "SYSTEM_ERROR PAYLOAD.SetWidgetValue:-7"
+
+    /** The GL60 Plus as it answered on 2026-12-06: 7 switches and 5 sliders (button 9 found by hand). */
+    private fun gl60(): List<Core.Try> {
+        val has = mapOf("SWITCH" to setOf(0, 1, 3, 4, 10, 11, 12), "RANGE" to setOf(2, 5, 6, 7, 8), "BUTTON" to setOf(9))
+        return (0..16).flatMap { i -> Core.TEST_ORDER.map { t -> Core.Try(t, i, if (i in has[t].orEmpty()) null else minus7, 60L + i) } }
+    }
+
+    @Test fun findsTheGl60sControls() {
+        assertEquals(
+            listOf(0, 1, 3, 4, 10, 11, 12).map { Core.Control("SWITCH", it) } + Core.Control("BUTTON", 9) +
+                listOf(2, 5, 6, 7, 8).map { Core.Control("RANGE", it) },
+            Core.controls(gl60()))
+        assertTrue(Core.ambiguous(gl60()).isEmpty())
+        assertTrue(Core.verdict(gl60()).contains("13 controls found"))
+        assertTrue(Core.scanTable(gl60()), Core.scanTable(gl60()).startsWith("Accepted: 13 of 85"))
+    }
+
+    @Test fun recognisesARefusal() {
+        assertTrue(Core.isRefusal(minus7))
+        assertTrue(!Core.isRefusal("SYSTEM_ERROR PAYLOAD.SetWidgetValue:-77"))
+        assertTrue(!Core.isRefusal("INVALID_PARAM"))
+        assertTrue(!Core.isRefusal(null))
+    }
+
+    @Test fun verdictTellsTheCasesApart() {
+        fun all(error: String?, ms: Long) = Core.verdict((0..5).map { Core.Try("SWITCH", it, error, ms) })
+        assertTrue(all(null, 60).startsWith("Every command was accepted"))
+        assertTrue(all(minus7, 60).contains("payload answered"))
+        assertTrue(all(minus7, 1).contains("SDK probably refused"))
+        assertTrue(all("INVALID_PARAM", 1).contains("nothing reached the payload"))
+        assertTrue(all("no answer in 3.0 s", 3000).startsWith("No command got an answer"))
+        assertEquals("Nothing was sent.", Core.verdict(emptyList()))
+    }
+
+    @Test fun oneControlPerNumberWhenTypesOverlap() {
+        val tries = listOf(Core.Try("RANGE", 4, null, 50), Core.Try("SWITCH", 4, null, 50))
+        assertEquals(listOf(Core.Control("SWITCH", 4)), Core.controls(tries))
+        assertEquals(setOf(4), Core.ambiguous(tries).keys)
+    }
+
+    @Test fun textChangesListsChangedLines() {
+        val a = "LED Temperature of Left :15\nGimbal Linkage : On"
+        assertEquals(listOf("Gimbal Linkage : On → Gimbal Linkage : Off"), Core.textChanges(a, a.replace("On", "Off")))
+        assertEquals(emptyList<String>(), Core.textChanges(a, a))
+        assertEquals(listOf("(nothing) → x"), Core.textChanges(null, "x"))
+    }
+
     @Test fun shapeIgnoresNumbersOnly() {
         val a = "LED Temperature of Left :34℃\nGimbal Linkage : On\n [1/4] ▶:a.mp3"
         val b = "LED Temperature of Left :33℃\nGimbal Linkage : On\n [1/4] ▶:a.mp3"

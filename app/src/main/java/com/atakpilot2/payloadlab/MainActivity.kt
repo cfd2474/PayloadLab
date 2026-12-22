@@ -16,6 +16,7 @@ import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -32,7 +33,7 @@ import java.util.TimeZone
 
 /**
  * One screen: what the app knows (left) and the log that becomes the report (right).
- * Reads are free; anything sent to the payload is confirmed first.
+ * Reads are free; anything sent to the payload is confirmed first (once for a whole scan).
  */
 class MainActivity : Activity() {
 
@@ -90,6 +91,7 @@ class MainActivity : Activity() {
 
     private lateinit var probeType: Spinner
     private lateinit var probeMax: EditText
+    private lateinit var findMax: EditText
     private lateinit var sendType: Spinner
     private lateinit var sendIndex: EditText
     private lateinit var sendValue: EditText
@@ -100,8 +102,8 @@ class MainActivity : Activity() {
         val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(12), px(8), px(12), px(8)) }
         left.addView(text("Payload Lab ${BuildConfig.VERSION_NAME} (${BuildConfig.GIT_COMMIT})", 18f, true))
         left.addView(text("For decoding a payload's controls. Close DJI Pilot 2 and ATAKPilot2 first (only one app can use the aircraft).", 13f))
-        left.addView(text("Steps 1–2 only read: fine on the ground with the propellers on and the motors off. " +
-            "Steps 3–4 can make the payload act: propellers off, nothing on the hooks, people clear.", 13f, color = Color.parseColor("#FFB74D")))
+        left.addView(text("On the ground with the motors off (the propellers can stay on). Finding and testing controls makes the " +
+            "payload act: people clear, nothing hanging on a hook, don't look into a light.", 13f, color = Color.parseColor("#FFB74D")))
         statusView = text("", 13f, color = Color.parseColor("#80CBC4"))
         left.addView(statusView)
 
@@ -109,7 +111,18 @@ class MainActivity : Activity() {
         portSpinner = Spinner(this)
         left.addView(row(portSpinner, button("Refresh") { Lab.attachAll(); refreshPorts() }))
 
-        left.addView(text("2. Collect (read-only)", 15f, true))
+        left.addView(text("2. Find controls (makes the payload act)", 15f, true))
+        findMax = number("highest number", "29")
+        left.addView(row(button("Find controls (about 1 min)") { confirmFind() }, findMax))
+        left.addView(row(
+            button("Test found controls") { startTest() },
+            button("Side channels") { port()?.let(Lab::sideChannels) },
+            button("Stop") { Lab.stop() },
+        ))
+        left.addView(text("Tries every control number and lists the ones the payload accepts. Then each one is worked in turn and you " +
+            "pick what it did. The report saves to Downloads.", 12f, color = Color.GRAY))
+
+        left.addView(text("3. Collect (read-only)", 15f, true))
         left.addView(row(button("Run read-only check (about 3 min)") {
             val p = port() ?: return@button
             Lab.check(p) { saveToDownloads() }
@@ -133,7 +146,7 @@ class MainActivity : Activity() {
             button("Stop") { Lab.stop() },
         ))
 
-        left.addView(text("3. Test one control (changes the payload)", 15f, true))
+        left.addView(text("4. Test one control (makes the payload act)", 15f, true))
         sendType = spinner(Core.TYPES)
         sendIndex = number("number", "0")
         sendValue = number("value", "1")
@@ -146,12 +159,12 @@ class MainActivity : Activity() {
             button("Something…") { observe() },
         ))
 
-        left.addView(text("4. Raw data (advanced, changes the payload)", 15f, true))
+        left.addView(text("5. Raw data (advanced, makes the payload act)", 15f, true))
         rawHex = EditText(this).apply { hint = "hex bytes, e.g. 24 05 00 01 01 00 23"; textSize = 14f; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY) }
         left.addView(rawHex)
         left.addView(row(button("Send raw…") { confirmRaw() }))
 
-        left.addView(text("5. Notes and report", 15f, true))
+        left.addView(text("6. Notes and report", 15f, true))
         noteText = EditText(this).apply { hint = "a note for the report"; textSize = 14f; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY) }
         left.addView(noteText)
         left.addView(row(
@@ -233,7 +246,7 @@ class MainActivity : Activity() {
         val value = sendValue.text.toString().toIntOrNull() ?: return toast("Enter a value")
         confirm("Send to the payload?",
             "${Lab.portLabel(p)}\n$type #$index = $value\n\nThis can make the payload act (a light, a hook release). " +
-                "Only on the ground, propellers off, nothing on the hooks, people clear.") {
+                "Only on the ground, motors off, nothing on the hooks, people clear.") {
             Lab.send(p, type, index, value)
         }
     }
@@ -242,9 +255,86 @@ class MainActivity : Activity() {
         val p = port() ?: return
         val bytes = Core.parseHex(rawHex.text.toString()) ?: return toast("Not valid hex bytes")
         confirm("Send raw bytes to the payload?",
-            "${Lab.portLabel(p)}\n${Core.hex(bytes)}\n\nUnknown bytes can make a payload act. Only on the ground, propellers off, nothing on the hooks.") {
+            "${Lab.portLabel(p)}\n${Core.hex(bytes)}\n\nUnknown bytes can make a payload act. Only on the ground, motors off, nothing on the hooks.") {
             Lab.sendRaw(p, bytes)
         }
+    }
+
+    // ---------------- find and test ----------------
+
+    /** The last scan: its port and controls. */
+    private var scanned: Pair<PayloadIndexType, List<Core.Control>>? = null
+    private val leftOn = ArrayList<Core.Control>()
+
+    private fun confirmFind() {
+        val p = port() ?: return
+        val max = findMax.text.toString().toIntOrNull()?.coerceIn(0, 63) ?: 29
+        confirm("Find the controls of ${Lab.portLabel(p)}?",
+            "This sends a command to every control number 0–$max. The payload can move, light up, make a sound or open a hook, " +
+                "and sliders end at their middle.\n\nOnly on the ground, motors off, nothing on the hooks, people clear.") {
+            Lab.findControls(p, max) { controls -> showFound(p, controls) }
+        }
+    }
+
+    private fun showFound(p: PayloadIndexType, controls: List<Core.Control>) {
+        scanned = p to controls
+        saveToDownloads()
+        if (isFinishing || isDestroyed) return
+        val b = AlertDialog.Builder(this)
+        if (controls.isEmpty()) b.setTitle("No controls found").setMessage(Lab.status() + "\n\nThe report is in Downloads.")
+            .setPositiveButton("OK", null)
+        else b.setTitle("${controls.size} controls found")
+            .setMessage("Next, the app works each one for a few seconds and asks what it did. Watch the payload.")
+            .setPositiveButton("Test them") { _, _ -> startTest() }
+            .setNegativeButton("Later", null)
+        b.show()
+    }
+
+    private fun startTest() {
+        val (p, controls) = scanned ?: return toast("Run Find controls first")
+        if (controls.isEmpty()) return toast("The last scan found no controls")
+        if (Lab.busy != null) return toast("Busy: ${Lab.busy}")
+        leftOn.clear()
+        testNext(p, controls, 0)
+    }
+
+    private fun testNext(p: PayloadIndexType, list: List<Core.Control>, i: Int) {
+        if (i >= list.size) return endTest(p)
+        toast("Testing ${list[i]} (${i + 1} of ${list.size}): watch the payload")
+        Lab.exercise(p, list[i]) { changes -> if (!isFinishing && !isDestroyed) askWhat(p, list, i, changes) }
+    }
+
+    private fun askWhat(p: PayloadIndexType, list: List<Core.Control>, i: Int, changes: List<String>) {
+        val c = list[i]
+        val other = "Something else (describe below)"
+        val choices = listOf("Nothing visible", "Light on", "Flashing / strobe", "Brighter or dimmer", "Red / blue lights",
+            "Moved", "Sound", "Hook or release", other)
+        val pick = spinner(choices)
+        val words = EditText(this).apply { hint = "details (optional)" }
+        val keep = CheckBox(this).apply { text = "Leave it on for the next controls (e.g. the light, to see its brightness)" }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(px(20), px(8), px(20), 0)
+            if (changes.isNotEmpty()) addView(TextView(context).apply { text = "The payload reported:\n" + changes.joinToString("\n") })
+            addView(pick); addView(words)
+            if (c.type == "SWITCH") addView(keep)
+        }
+        AlertDialog.Builder(this).setTitle("$c (${i + 1} of ${list.size}): what happened?")
+            .setMessage("The app sent ${Core.testValues(c.type).joinToString(", then ")}.")
+            .setView(ScrollView(this).apply { addView(box) }).setCancelable(false)
+            .setPositiveButton("Next") { _, _ ->
+                val detail = words.text.toString().trim()
+                val chosen = choices[pick.selectedItemPosition]
+                val what = (if (chosen == other) "Something else" else chosen) + if (detail.isEmpty()) "" else ": $detail"
+                if (keep.isChecked) leftOn += c
+                Lab.settle(p, c, what, keep.isChecked) { testNext(p, list, i + 1) }
+            }
+            .setNeutralButton("Again") { _, _ -> testNext(p, list, i) }
+            .setNegativeButton("Finish") { _, _ -> leftOn += c; endTest(p) }
+            .show()
+    }
+
+    private fun endTest(p: PayloadIndexType) {
+        Lab.restAll(p, leftOn.toList()) { leftOn.clear(); saveToDownloads() }
     }
 
     private fun observe() {
@@ -267,12 +357,14 @@ class MainActivity : Activity() {
             |Payload Lab report
             |App: ${BuildConfig.VERSION_NAME} (${BuildConfig.GIT_COMMIT}) · DJI SDK $sdk
             |Device: ${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE}
+            |Aircraft: ${Lab.aircraft()}
             |Time: ${utc.format(Date())}
             |Ports: $ports
             |
             """.trimMargin()
         val latest = Lab.latestValues()
-        return name to head + "\n" + Lab.logText() + "\n" + (if (latest.isNotEmpty()) "\n$latest\n" else "")
+        val found = Lab.foundTable()
+        return name to head + "\n" + (if (found.isNotEmpty()) "$found\n\n" else "") + Lab.logText() + "\n" + (if (latest.isNotEmpty()) "\n$latest\n" else "")
     }
 
     private fun share() {
