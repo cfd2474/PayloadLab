@@ -322,7 +322,7 @@ class MainActivity : Activity() {
         val with = steps[0].with
         val other = "Something else (describe below)"
         val choices = listOf(Core.NOTHING, Core.LIGHT, "Flashing / strobe", "Brighter or dimmer", "Red / blue lights",
-            "Moved", "Sound", "Hook or release", other)
+            "Moved", "Sound", Core.HOOK, other)
         val pick = spinner(choices)
         val words = EditText(this).apply { hint = "details (optional)" }
         val box = LinearLayout(this).apply {
@@ -331,7 +331,7 @@ class MainActivity : Activity() {
             addView(pick); addView(words)
         }
         AlertDialog.Builder(this).setTitle("$c: what happened?")
-            .setMessage("The app sent ${Core.testValues(c.type).joinToString(", then ")}" +
+            .setMessage("The app sent ${Lab.testValues(c).joinToString(", then ")}" +
                 (if (with != null) ", with $with on. Did anything change?" else "."))
             .setView(ScrollView(this).apply { addView(box) }).setCancelable(false)
             .setPositiveButton("Next") { _, _ ->

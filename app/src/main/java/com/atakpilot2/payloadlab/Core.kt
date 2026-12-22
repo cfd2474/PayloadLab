@@ -62,15 +62,31 @@ object Core {
     /** What the scan sends each number to see if it's there: off, first item, or a slider's middle. */
     fun scanValue(type: String): Int = if (type == "RANGE") 50 else 0
 
-    /** The values that make a control do something, in order. */
-    fun testValues(type: String): List<Int> = when (type) {
+    /** The values that make a control do something, in order; [rest] is the value it's normally at. */
+    fun testValues(type: String, rest: Int = scanValue(type)): List<Int> = when (type) {
         "RANGE" -> listOf(0, 100)
-        "LIST" -> listOf(1, 2)
+        "LIST" -> (0..2).filter { it != rest }
+        "SWITCH" -> listOf(if (rest == 1) 0 else 1)
         else -> listOf(1)
     }
 
-    /** The value a control is left at after its test. */
-    fun restValue(type: String): Int = scanValue(type)
+    const val HOOK = "Hook or release"
+
+    /**
+     * Whether a tested control is put back to its rest value. A button has none, and some payloads
+     * act on any value: the FT30's hooks opened again when their switch or button was sent 0.
+     */
+    fun sendsRest(type: String, answer: String?): Boolean = type != "BUTTON" && !(type == "SWITCH" && answer.orEmpty().startsWith(HOOK))
+
+    /**
+     * Values to try to undo a scan command that changed the payload's status text for good (the
+     * scan's 0 switched the FT30 from English to Chinese). None for controls with no such state.
+     */
+    fun undoValues(type: String): List<Int> = when (type) {
+        "SWITCH" -> listOf(1)
+        "LIST" -> listOf(1, 2, 3, 4)
+        else -> emptyList()
+    }
 
     const val NOTHING = "Nothing visible"
     const val LIGHT = "Light on"

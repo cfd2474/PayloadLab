@@ -415,6 +415,33 @@ object Lab {
         return Core.Try(type, index, err, android.os.SystemClock.elapsedRealtime() - t0)
     }
 
+    /** Values the scan found controls at (from the status text), when not the scan's own value. */
+    private val rests = java.util.concurrent.ConcurrentHashMap<Core.Control, Int>()
+    private fun restOf(c: Core.Control): Int = rests[c] ?: Core.scanValue(c.type)
+
+    /** What the last [exercise] of this control sends. */
+    fun testValues(c: Core.Control): List<Int> = Core.testValues(c.type, restOf(c))
+
+    /**
+     * After the scan's command to [c]: if the wording of the status text changed from [before] and
+     * doesn't change back by itself (as when a hook opens and closes), tries the control's other
+     * values until it reads as before, and remembers that value.
+     */
+    private fun undo(p: PayloadIndexType, mgr: IPayloadManager, c: Core.Control, before: String?) {
+        if (before == null || Core.undoValues(c.type).isEmpty()) return
+        fun same() = statusOf(p)?.let(Core::shape) == Core.shape(before)
+        if (same()) return
+        for (i in 1..6) { Thread.sleep(500); if (same()) return }
+        for (v in Core.undoValues(c.type)) {
+            if (cancel || !grounded()) return
+            val r = trySend(mgr, c.type, c.index, v)
+            Thread.sleep(1200)
+            if (r.error == null && same()) { rests[c] = v; note("    put back to $v, where it was"); return }
+        }
+        trySend(mgr, c.type, c.index, Core.scanValue(c.type))
+        note("    couldn't put it back: left at ${Core.scanValue(c.type)}")
+    }
+
     /** What each tested control did, in the tester's words; printed at the top of the report. */
     private val found = LinkedHashMap<Core.Control, String>()
     fun foundTable(): String = synchronized(found) {
@@ -433,6 +460,7 @@ object Lab {
         note("==== FIND CONTROLS ${portLabel(p)}, aircraft ${aircraft()} ====")
         note("sending ${Core.TEST_ORDER.joinToString(", ") { "$it=${Core.scanValue(it)}" }} to #0..#$maxIndex")
         val tries = ArrayList<Core.Try>()
+        rests.clear()
         var silent = 0
         scan@ for (i in 0..maxIndex) {
             if (!grounded()) break
@@ -446,6 +474,7 @@ object Lab {
                 if (r.error == null) {
                     note("  ${Core.key(t, i)} accepted ${Core.scanValue(t)} in ${r.ms} ms")
                     Core.textChanges(before, statusOf(p)).forEach { note("    status text: $it") }
+                    undo(p, mgr, Core.Control(t, i), before)
                 }
                 silent = if (r.error?.startsWith("no answer") == true) silent + 1 else 0
                 if (silent >= 12) { note("  12 commands in a row with no answer: stopping"); break@scan }
@@ -477,7 +506,7 @@ object Lab {
         }
         val before = statusOf(p)
         dataSince = 0
-        for (v in Core.testValues(c.type)) {
+        for (v in testValues(c)) {
             val r = trySend(mgr, c.type, c.index, v)
             note("  $c = $v: ${r.error ?: "accepted"} (${r.ms} ms)")
             Thread.sleep(2000)
@@ -488,19 +517,20 @@ object Lab {
         next = { onDone(changes) }
     }
 
-    /** Records what [c] did and puts it back to rest; then [onDone]. */
+    /** Records what [c] did and puts it back to rest if it has a rest value; then [onDone]. */
     fun settle(p: PayloadIndexType, c: Core.Control, what: String, onDone: () -> Unit) = run("settle $c") {
         note("OBSERVED $c: $what")
         synchronized(found) { found[c] = what }
-        rest(p, c)
+        if (Core.sendsRest(c.type, what)) rest(p, c)
         next = onDone
     }
 
     private fun rest(p: PayloadIndexType, c: Core.Control) {
         val mgr = managers()[p] ?: return
         if (!grounded()) return
-        val r = trySend(mgr, c.type, c.index, Core.restValue(c.type))
-        note("  $c back to ${Core.restValue(c.type)}: ${r.error ?: "accepted"}")
+        if (c.type == "BUTTON") return
+        val r = trySend(mgr, c.type, c.index, restOf(c))
+        note("  $c back to ${restOf(c)}: ${r.error ?: "accepted"}")
     }
 
     /** Puts the controls that may still be on (a light or lock) back to rest; then [onDone]. */

@@ -91,6 +91,26 @@ class CoreTest {
         assertEquals(emptyList<Core.Step>(), Core.afterAll(said + (Core.Control("SWITCH", 3) to "Light on")))
     }
 
+    /** From the FT30 on 2026-12-22: 0 opened its hooks again, and its language list was at 1. */
+    @Test fun nothingIsSentBackToWhatActsOnAnyValue() {
+        assertTrue(!Core.sendsRest("BUTTON", "Nothing visible"))
+        assertTrue(!Core.sendsRest("SWITCH", "Hook or release (with SWITCH#0 on): left"))
+        assertTrue(Core.sendsRest("SWITCH", "Light on"))
+        assertTrue(Core.sendsRest("SWITCH", null))
+        assertTrue(Core.sendsRest("RANGE", "Moved"))
+        assertTrue(Core.sendsRest("LIST", "Hook or release"))
+    }
+
+    @Test fun testsMoveAwayFromTheRestValue() {
+        assertEquals(listOf(1), Core.testValues("SWITCH"))
+        assertEquals(listOf(0), Core.testValues("SWITCH", 1))
+        assertEquals(listOf(1, 2), Core.testValues("LIST"))
+        assertEquals(listOf(0, 2), Core.testValues("LIST", 1))
+        assertEquals(listOf(0, 100), Core.testValues("RANGE"))
+        assertEquals(emptyList<Int>(), Core.undoValues("BUTTON"))
+        assertTrue(1 in Core.undoValues("LIST"))
+    }
+
     @Test fun recognisesARefusal() {
         assertTrue(Core.isRefusal(minus7))
         assertTrue(!Core.isRefusal("SYSTEM_ERROR PAYLOAD.SetWidgetValue:-77"))
